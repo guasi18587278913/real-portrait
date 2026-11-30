@@ -1,0 +1,11 @@
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
+venv/
+# 钥匙和个人照片、任务目录都不进仓库
+.env
+env
+*.env
+jobs/
+job/

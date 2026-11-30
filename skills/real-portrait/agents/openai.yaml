@@ -1,0 +1,4 @@
+interface:
+  display_name: "活人感照片"
+  short_description: "把几张生活照变成像本人、像实拍的形象照：先查照片、试拍两张，再出整套并提示像不像"
+  default_prompt: "请用 $real-portrait，把我这几张生活照做成活人感照片。"

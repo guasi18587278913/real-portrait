@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# 活人感照片的启动器：第一次运行时建一个独立的 Python 环境并装好运行库，之后直接用。
+# 用法：bash scripts/rp check <照片>   其余子命令见 scripts/portrait.py
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
+venv="${REAL_PORTRAIT_VENV:-$HOME/.cache/real-portrait/venv}"
+python="$venv/bin/python"
+[[ -x "$python" ]] || python="$venv/Scripts/python.exe"
+
+if [[ ! -x "$python" ]] || ! "$python" -c "import cv2, numpy, PIL" >/dev/null 2>&1; then
+  base="${REAL_PORTRAIT_PYTHON:-}"
+  if [[ -z "$base" ]]; then
+    for candidate in python3 python py; do
+      if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
+        base="$candidate"; break
+      fi
+    done
+  fi
+  if [[ -z "$base" ]]; then
+    echo "需要 Python 3.9 或更新的版本。装好后再运行。" >&2
+    exit 1
+  fi
+  echo "第一次运行：正在准备运行环境（约 1 分钟，要下载 80MB 左右）……" >&2
+  if ! "$base" -m venv "$venv"; then
+    echo "建不了 Python 环境。Ubuntu、Debian 上先装 python3-venv，再运行一次。" >&2
+    exit 1
+  fi
+  python="$venv/bin/python"
+  [[ -x "$python" ]] || python="$venv/Scripts/python.exe"
+  "$python" -m pip install --quiet --upgrade pip >&2
+  "$python" -m pip install --quiet -r "$here/requirements.txt" >&2
+  echo "运行环境准备好了。" >&2
+fi
+
+exec "$python" "$here/portrait.py" "$@"
