@@ -5,6 +5,7 @@
   check     本机检查照片，裁出参考图（不花钱、照片不出电脑）
   identity  记下这个人的固定描述（性别、发型、眼镜、衣服、背景）
   shoot     出图。不带 --confirm 只报价；带了才真的花钱
+  cover     照几张喜欢的封面样式，给新主题做一张带标题的封面。同样不带 --confirm 只报价
   page      生成看图页
 
 人脸检测和比对用 OpenCV 的 YuNet、SFace 两个开源模型，只在本机运行。
@@ -75,7 +76,13 @@ SCENE_ZH = {
     "摊手": "双手在腰前摊开、掌心朝上，像在介绍东西，边笑边对镜头说话",
 }
 PRONOUNS = {"he": ("he", "him", "his"), "she": ("she", "her", "her"), "they": ("they", "them", "their")}
-DEFAULT_IDENTITY = {"clothes": "a plain black crew-neck sweatshirt", "background": "a plain light-grey wall", "glasses": "", "extra": "", "skin": ""}
+DEFAULT_IDENTITY = {"clothes": "a plain black crew-neck sweatshirt", "background": "a plain light-grey wall", "glasses": "", "extra": "",
+                    "skin": "", "groom": ""}
+
+# 封面：样式参考最多几张；打码范围和封面搭子 face_blur.py 一样（脸框往外扩一点，一张脸横着最多 8 格马赛克）
+MAX_STYLES = 4
+BLUR_SIDE, BLUR_TOP, BLUR_BOTTOM, BLUR_BLOCKS = 0.15, 0.25, 0.10, 8
+MASK_SCORE = 0.5
 
 
 def die(message, code=1):
@@ -196,6 +203,42 @@ def crop_reference(image, box):
     crop = image.crop(box)
     crop.thumbnail((1600, 1600))
     return crop
+
+
+def mask_faces(faces, src, dst):
+    """封面样式参考：在本机找到里面的脸、打上马赛克再存成 JPG。别人的脸不交给模型，也免得模型照着那张脸画。
+    返回打了码的脸数。
+
+    找脸不用 Faces.detect：那个是给认人用的，只留把握大的脸。这里宁可多打一块，也不放过一张脸，
+    门槛和封面搭子 face_blur.py 一样用 0.5。"""
+    from PIL import Image
+    cv2, np = faces.cv2, faces.np
+    image = load_image(src)
+    image.thumbnail((2048, 2048))
+    bgr = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
+    scale = min(1.0, 1280 / max(bgr.shape[:2]))
+    if scale < 1:
+        bgr = cv2.resize(bgr, (int(bgr.shape[1] * scale), int(bgr.shape[0] * scale)), interpolation=cv2.INTER_AREA)
+    faces.det.setInputSize((bgr.shape[1], bgr.shape[0]))
+    faces.det.setScoreThreshold(MASK_SCORE)
+    try:
+        _, found = faces.det.detect(bgr)
+    finally:
+        faces.det.setScoreThreshold(0.6)
+    found = [] if found is None else [f for f in found if f[14] >= MASK_SCORE]
+    count = 0
+    for face in found:
+        x, y, w, h = [float(v) / scale for v in face[:4]]
+        left, top = max(0, int(x - BLUR_SIDE * w)), max(0, int(y - BLUR_TOP * h))
+        right, bottom = min(image.width, int(x + w + BLUR_SIDE * w)), min(image.height, int(y + h + BLUR_BOTTOM * h))
+        if right - left < 4 or bottom - top < 4:
+            continue
+        region = image.crop((left, top, right, bottom))
+        small = region.resize((BLUR_BLOCKS, max(1, round(BLUR_BLOCKS * region.height / region.width))), Image.BILINEAR)
+        image.paste(small.resize(region.size, Image.NEAREST), (left, top))
+        count += 1
+    image.save(dst, quality=93)
+    return count
 
 
 # ---------- 任务目录 ----------
@@ -330,7 +373,7 @@ def cmd_check(args):
     old = load_job(path) if (path / "job.json").exists() else {}
     job = {"created": old.get("created") or datetime.datetime.now().isoformat(timespec="seconds"),
            "photos": photos, "pairs": pairs, "blocking": blocking, "advice": advice,
-           "identity": old.get("identity", {}), "ref_urls": {}, "tasks": old.get("tasks", [])}
+           "identity": old.get("identity", {}), "ref_urls": {}, "tasks": old.get("tasks", []), "covers": old.get("covers", {})}
     save_job(path, job)
 
     print(f"任务目录：{path}")
@@ -366,7 +409,7 @@ def cmd_identity(args):
     path = job_dir(args.job)
     job = load_job(path)
     ident = dict(DEFAULT_IDENTITY, **job.get("identity", {}))
-    for key in ("who", "pronoun", "hair", "glasses", "clothes", "background", "extra", "skin"):
+    for key in ("who", "pronoun", "hair", "glasses", "clothes", "background", "extra", "skin", "groom"):
         value = getattr(args, key)
         if value is not None:
             ident[key] = value.strip()
@@ -413,9 +456,65 @@ def build_prompt(ident, scene, n_refs, custom=None):
                 f"Only {his} expression and pose change, as described above. "
                 f"Do not copy the backgrounds, clothes, accessories or lighting of the reference photos.")
     clean = "The photo fills the whole frame: no borders, no film edges, no watermark, no text or numbers anywhere."
-    ending = ("Do not over-beautify: no retouching, no beauty filter, no smooth skin. "
-              "Avoid cinematic lighting, dramatic contrast and colour grading.")
+    groom = (ident.get("groom") or "").strip().rstrip(".").strip()
+    if groom:   # 用户要求轻度修饰（比如刮掉胡茬）：只修这一处，仍然不许磨成塑料皮
+        ending = (f"{groom}. Everything else about {his} face stays the same. "
+                  f"Keep natural skin texture: no heavy retouching, no beauty filter, no plastic or airbrushed skin. "
+                  "Avoid cinematic lighting, dramatic contrast and colour grading.")
+    else:
+        ending = ("Do not over-beautify: no retouching, no beauty filter, no smooth skin. "
+                  "Avoid cinematic lighting, dramatic contrast and colour grading.")
     return f"This is a real photograph. {first}\n{frame} {camera}\n{skin}\n{hair}\n{identity}\n{clean}\n{ending}"
+
+
+def build_cover_prompt(ident, n_styles, n_refs, masked, look, scene, title, above="", below="", clothes=""):
+    """封面：照样式参考的风格，给新主题做一张带标题的封面。图的顺序：先样式参考，后本人参考照。"""
+    he, him, his = PRONOUNS[ident["pronoun"]]
+    plural = ident["pronoun"] == "they"
+    is_, wears, does = ("are", "wear", "do") if plural else ("is", "wears", "does")
+    who = ident["who"].strip()
+    first_ref, last_ref = n_styles + 1, n_styles + n_refs
+    styles = "Image 1 is a cover" if n_styles == 1 else f"Images 1-{n_styles} are covers"
+    refs = f"image {first_ref} is a real photo" if n_refs == 1 else f"images {first_ref}-{last_ref} are real photos"
+    refs_short = f"image {first_ref}" if n_refs == 1 else f"images {first_ref}-{last_ref}"
+    hidden = " Faces in them are pixelated only to hide who those people are." if masked else ""
+    look = look.strip().rstrip(".") or ("their title lettering, colour palette, composition, kind of scene, lighting and decorations")
+    lines = []
+    if above:
+        lines.append(f"- a short smaller line just above the headline: 「{above}」")
+    lines.append(f"- the headline, the biggest and boldest thing on the cover: 「{title}」")
+    if below:
+        lines.append(f"- a line just below the headline, as part of the same title block: 「{below}」")
+    glasses = ident.get("glasses", "").strip()
+    glasses_part = (f" - and keep {his} {glasses}, with no glare or coloured reflections on the lenses"
+                    if glasses and glasses.lower() != "none" else f"; {he} {does} not wear glasses")
+    extra = (ident.get("extra", "").strip().rstrip(".") + ". ") if ident.get("extra", "").strip() else ""
+    wear = (clothes or ident.get("clothes") or DEFAULT_IDENTITY["clothes"]).strip().rstrip(".")
+    groom = (ident.get("groom") or "").strip().rstrip(".").strip()
+    finish = (f"{groom}. Everything else about {his} face stays the same. " if groom else "")
+    skin = (ident.get("skin") or "").strip()   # identity --skin 改写过肤质的，封面也照用
+    finish += skin if skin else f"{his.capitalize()} skin looks natural, with real texture: not plastic, waxy or airbrushed."
+    return (
+        f"{styles} made by other creators, used only as style references.{hidden} "
+        f"{refs[0].upper()}{refs[1:]} of {who}, the person who must appear on the new cover.\n"
+        f"Make a new vertical 3:4 cover for a different topic, in the same visual style as the style references. "
+        f"Take from them {look}. Do not copy their specific scenes, props, people or words.\n"
+        f"Scene: {scene.strip()}\n"
+        f"Text on the cover. Write exactly these, character for character, with nothing added, missing or changed. "
+        f"Keep all of it together in one title block, placed the way the style references place their titles, well inside the frame, "
+        f"never touching the edges and never covered by the person or the props:\n" + "\n".join(lines) + "\n"
+        f"No other text, letters or numbers anywhere on the cover. No watermark, no logo, no account name, no app icons. "
+        f"If the style references contain app interface elements, such as a round play button, do not draw them.\n"
+        f"The person: {he} {is_} the same person as in {refs_short}, which {'is a real photo' if n_refs == 1 else 'are real photos'} of {him}. "
+        f"Keep {his} face exactly as it is in {'that photo' if n_refs == 1 else 'those photos'} - face shape and width, jawline, eyes, eyebrows, nose, "
+        f"mouth, ears and hairline{glasses_part}. Do not make {his} face thinner or rounder, and do not redesign {him}. {extra}"
+        f"{his.capitalize()} face is turned toward the camera and seen from the front, as in {his} photos. "
+        f"Do not use the face, hair or body of anyone in the style references. {he.capitalize()} {wears} {wear}. "
+        f"Do not copy the backgrounds, clothes, accessories or lighting of {refs_short}.\n"
+        f"{his.capitalize()} hair is {ident['hair'].rstrip('.')}; follow this description even where {his} photos show it differently.\n"
+        f"{finish}\n"
+        f"No mosaic or pixelation anywhere on the new cover."
+    )
 
 
 # ---------- EVOLINK 接口 ----------
@@ -796,6 +895,198 @@ def cmd_shoot(args):
     return 0 if all(t["status"] == "completed" for t in new_tasks) else 7
 
 
+# ---------- cover：照样式参考做封面 ----------
+
+def submit_cover(path, job, name, urls, retry_of=None):
+    scene = f"封面-{name}"
+    info = job["covers"][name]
+    index = 1 + sum(1 for t in job["tasks"] if t["scene"] == scene)
+    payload = {"model": MODEL, "size": "3:4", "resolution": "2K", "quality": "xhigh", "prompt": info["prompt"], "image_urls": urls}
+    status, data = api("POST", "/v1/images/generations", payload)
+    task_id = data.get("id") if isinstance(data, dict) else None
+    task = {"scene": scene, "kind": "cover", "index": index, "custom": info["label"], "task": task_id, "t0": time.time(),
+            "retry_of": retry_of, "status": "submitted" if task_id else "submit_failed",
+            "error": None if task_id else explain(status, data), "http": status}
+    job["tasks"].append(task)
+    save_job(path, job)
+    print(f"  已提交 {scene}-{index}" if task_id else f"  提交失败 {scene}-{index}：{task['error']}")
+    return task
+
+
+def is_cover(task):
+    return task.get("kind") == "cover" or task["scene"].startswith("封面-")
+
+
+STOP_HTTP = (0, 401, 402, 403)   # 网络断了、钥匙无效、余额不足、没权限：后面的都别再提交
+
+
+def cmd_cover(args):
+    path = job_dir(args.job)
+    job = load_job(path)
+    if job.get("blocking"):
+        die("照片的问题还没解决：" + "；".join(job["blocking"]) + " 换好照片后重新运行 check。", 2)
+    ident = job.get("identity") or {}
+    if not ident.get("who") or ident.get("pronoun") not in PRONOUNS or not ident.get("hair"):
+        die("还没记全这个人的描述（who、pronoun、hair）。先运行 identity。")
+    refs = [ref for ref in job_refs(job) if (path / ref).exists()]
+    if not refs:
+        die("没有参考图。先运行 check。")
+    name_given = args.name is not None
+    name = (args.name or "封面").strip()
+    if not name or len(name) > 20 or not all(ch.isalnum() or ch in "-_" for ch in name):
+        die("--name 只能用字母、数字、汉字、- 和 _，不超过 20 个字。")
+    job.setdefault("covers", {})
+    spent_before = sum(t.get("credits") or 0 for t in job["tasks"])
+    scene = f"封面-{name}"
+
+    if args.resume:
+        new_tasks = [t for t in job["tasks"] if is_cover(t) and (not name_given or t["scene"] == scene)
+                     and (t["status"] in PENDING or t["status"] == "download_failed")]
+        if not new_tasks:
+            print("没有要接着等的封面。" + (f"（“{name}”这一组都已经出完或没出成）" if name_given else ""))
+            return 0
+        estimate, total = 0.0, 0
+    else:
+        same = [t for t in job["tasks"] if t["scene"] == scene]
+        if any(t["status"] in PENDING or t["status"] == "download_failed" for t in same):
+            die(f"“{name}”这一组上次还没出完。先运行 cover --job {path} --name {name} --resume 接着等，不会再扣费。", 8)
+        if any(t["status"] == "completed" for t in same):
+            die(f"“{name}”这个名字已经出过封面了。要再出一张，换一个 --name（比如 {name}-2），免得盖掉上次的记录。", 8)
+        styles = [Path(s).expanduser() for s in args.styles or []]
+        if not 1 <= len(styles) <= MAX_STYLES:
+            die(f"--styles 要给 1 到 {MAX_STYLES} 张喜欢的封面。")
+        missing = [str(s) for s in styles if not s.is_file()]
+        if missing:
+            die("找不到样式参考：" + "、".join(missing))
+        title = (args.title or "").strip()
+        if not title or not (args.scene or "").strip():
+            die("要给 --title 大标题和 --scene 画面描述（英文）。")
+        if not 1 <= args.n <= 4:
+            die("--n 只能是 1 到 4。")
+        faces = Faces()
+        (path / "styles").mkdir(exist_ok=True)
+        style_files, per_style = [], []
+        for i, src in enumerate(styles, 1):
+            dst = path / "styles" / f"{name}-{i}.jpg"
+            try:
+                per_style.append(mask_faces(faces, src, dst))
+            except Exception as error:
+                die(f"处理这张样式参考时出错（{src}）：{error!r}。没有上传任何东西。")
+            style_files.append(f"styles/{name}-{i}.jpg")
+        masked = sum(per_style)
+        above, below = (args.above or "").strip(), (args.below or "").strip()
+        prompt = build_cover_prompt(ident, len(style_files), len(refs), masked > 0, args.look or "", args.scene,
+                                    title, above, below, (args.clothes or "").strip())
+        label = "／".join(x for x in (above, title, below) if x)
+        job["covers"][name] = {"styles": style_files, "masked": masked, "per_style": per_style, "prompt": prompt, "label": label}
+        save_job(path, job)
+        (path / "styles" / f"{name}-提示词.txt").write_text(prompt, encoding="utf-8")
+        total = args.n
+        estimate = total * CREDITS_PER_IMAGE
+
+    if args.budget is not None and not (args.budget == args.budget and 0 < args.budget < 1e6):
+        die("--budget 要写一个正数（积分）。", 6)
+    # 封面默认只出 1 张，1.5 倍不够自动重出一次，所以默认上限至少多留一张的钱
+    budget = args.budget if args.budget is not None else max(estimate * 1.5, estimate + CREDITS_PER_IMAGE)
+    if args.budget is not None and estimate > args.budget:
+        die(f"这次要出 {total} 张，预计 {estimate:.0f} 积分，超过了给的上限 {args.budget:.0f} 积分。减少张数，或调高 --budget。", 6)
+
+    def no_face_note(info):
+        empty = [str(i) for i, n in enumerate(info.get("per_style") or [], 1) if n == 0]
+        if empty:
+            print(f"  注意：第 {'、'.join(empty)} 张样式参考里没找到脸。画面里要是有人，他的脸没被打码；"
+                  f"先打开 styles/ 看一眼，要遮就遮原图再重新报价（别直接改 styles/ 里的图，加 --confirm 时会按原图重新打码）。")
+
+    if not args.resume and not args.confirm:
+        info = job["covers"][name]
+        print(f"样式参考 {len(info['styles'])} 张，里面的 {info['masked']} 张脸已在本机打码（存在 styles/）。")
+        no_face_note(info)
+        print(f"封面上的字：{info['label']}")
+        print(f"提示词全文：{path / 'styles' / (name + '-提示词.txt')}")
+        print(f"报价：{total} 张封面，预计 {estimate:.0f} 积分，约 {estimate / 10:.1f} 元（按每张 {CREDITS_PER_IMAGE:.0f} 积分估）。")
+        print(f"  相似度低于 {SAME_PERSON} 的会自动重出一次，这次最多花 {budget:.0f} 积分。")
+        print(f"  这个任务已经花了 {spent_before:.1f} 积分。")
+        print("用户同意后，同一条命令加上 --confirm 再运行。")
+        return 0
+
+    api_key()  # 没有钥匙会在这里停下
+    urls, stopped = [], False
+    if total:
+        left = balance()
+        if left is not None and left < estimate:
+            die(f"EVOLINK 余额 {left:.0f} 积分，不够这次的 {estimate:.0f} 积分。充值后再试。", 5)
+        marks = {ref: hashlib.sha256((path / ref).read_bytes()).hexdigest() for ref in refs}
+        if job.get("ref_marks") != marks or set(job.get("ref_urls") or {}) != set(refs):
+            print(f"上传 {len(refs)} 张参考图到 EVOLINK……")
+            job["ref_urls"] = {ref: upload(path / ref) for ref in refs}
+            job["ref_marks"] = marks
+            save_job(path, job)
+        info = job["covers"][name]
+        print(f"上传 {len(info['styles'])} 张样式参考（找到的 {info['masked']} 张脸已打码）……")
+        no_face_note(info)
+        info["urls"] = [upload(path / s) for s in info["styles"]]
+        save_job(path, job)
+        urls = info["urls"] + [job["ref_urls"][ref] for ref in refs]
+        new_tasks = []
+        for _ in range(total):
+            task = submit_cover(path, job, name, urls)
+            new_tasks.append(task)
+            if task["status"] == "submit_failed" and task.get("http") in STOP_HTTP:
+                print("  钥匙、余额或网络有问题，后面的先不提交了，也不自动重出。")
+                stopped = True
+                break
+
+    wait_tasks(path, job)
+    faces = Faces()
+    ref_features = reference_features(faces, path, job)
+
+    def score_all():
+        for task in job["tasks"]:
+            if task["status"] == "completed" and "score" not in task:
+                task["score"] = score_file(faces, path / task["file"], ref_features)
+                task["label"] = label_of(task["score"])
+        save_job(path, job)
+
+    score_all()
+    spent_now = sum((t.get("credits") or CREDITS_PER_IMAGE) for t in new_tasks
+                    if t["status"] in ("completed", "download_failed") or t["status"] in PENDING)
+    redo = [] if args.resume or stopped else [t for t in new_tasks if t.get("status") == "completed" and t.get("score") is not None
+                                              and t["score"] < SAME_PERSON and not t.get("retry_of")]
+    resubmitted = False
+    for task in redo:
+        if not urls or spent_now + CREDITS_PER_IMAGE > budget:
+            print(f"  {task['scene']}-{task['index']} 不像（{task['score']:.2f}），但再出会超过这次的上限，没有重出。")
+            continue
+        print(f"  {task['scene']}-{task['index']} 不像（{task['score']:.2f}），自动重出一次。")
+        again = submit_cover(path, job, name, urls, retry_of=f"{task['scene']}-{task['index']}")
+        new_tasks.append(again)
+        if again["status"] == "submitted":
+            spent_now += CREDITS_PER_IMAGE
+            resubmitted = True
+        elif again.get("http") in STOP_HTTP:
+            print("  钥匙、余额或网络有问题，不再重出。")
+            break
+    if resubmitted:
+        wait_tasks(path, job)
+        score_all()
+
+    write_page(path, job)
+    spent_total = sum(t.get("credits") or 0 for t in job["tasks"])
+    print("结果：")
+    for task in new_tasks:
+        if task["status"] == "completed":
+            score = "—" if task["score"] is None else f"{task['score']:.2f}"
+            print(f"  {task['file']}  相似度 {score}  {task['label']}")
+        elif task["status"] in PENDING:
+            print(f"  {task['scene']}-{task['index']}  还没出完，稍后运行 cover --resume 接着等")
+        else:
+            print(f"  {task['scene']}-{task['index']}  没出成：{task.get('error')}")
+    print(f"这次花了 {spent_total - spent_before:.1f} 积分，这个任务累计 {spent_total:.1f} 积分（约 {spent_total / 10:.1f} 元）。")
+    print("记得自己逐张看：字有没有写错、手和画面边缘、人像不像。")
+    print(f"看图页：{path / 'index.html'}")
+    return 0 if all(t["status"] == "completed" for t in new_tasks) else 7
+
+
 # ---------- page：看图页 ----------
 
 def write_page(path, job):
@@ -817,13 +1108,19 @@ def write_page(path, job):
                 f'<div class="score {level}">{html.escape(label)}{number}</div></figcaption></figure>')
 
     heads = sorted((t for t in done if t["scene"] == "头像"), key=lambda t: order.get(t.get("label"), 9))
-    others = sorted((t for t in done if t["scene"] != "头像"), key=lambda t: order.get(t.get("label"), 9))
+    covers = sorted((t for t in done if is_cover(t)), key=lambda t: order.get(t.get("label"), 9))
+    others = sorted((t for t in done if t["scene"] != "头像" and not is_cover(t)), key=lambda t: order.get(t.get("label"), 9))
     refs = "".join(f'<img src="{html.escape(ref)}" alt="">' for ref in job_refs(job))
     sections = ""
     if heads:
         sections += f'<h2>头像</h2><div class="grid">{"".join(card(t) for t in heads)}</div>'
     if others:
         sections += f'<h2>半身照</h2><div class="grid">{"".join(card(t) for t in others)}</div>'
+    if covers:
+        sections += f'<h2>封面</h2><div class="grid">{"".join(card(t) for t in covers)}</div>'
+        style_imgs = "".join(f'<img src="{html.escape(s)}" alt="">' for info in (job.get("covers") or {}).values() for s in info.get("styles", []))
+        if style_imgs:
+            sections += f'<h2>封面用的样式参考（脸已在本机打码）</h2><div class="refs">{style_imgs}</div>'
     if failed:
         items = "".join(f"<li>{html.escape(t['scene'])}-{t['index']}：{html.escape(str(t.get('error') or t['status']))}</li>" for t in failed)
         sections += f"<h2>没出成的</h2><ul>{items}</ul>"
@@ -893,7 +1190,8 @@ def main():
     for key, text in (("who", '谁，例："a young Chinese man"、"a woman in her thirties"'), ("pronoun", "he / she / they"),
                       ("hair", '发型，例："black, short and tidy"'), ("glasses", '眼镜，例："thin metal-frame glasses with clear lenses"；不戴写 none'),
                       ("clothes", "衣服，默认纯黑圆领卫衣"), ("background", "背景，默认浅灰素墙"), ("extra", "必须保留的特征，一句英文"),
-                      ("skin", "改写肤质那一句（整句英文）；不填用默认的“看得见毛孔和细纹”")):
+                      ("skin", "改写肤质那一句（整句英文）；不填用默认的“看得见毛孔和细纹”"),
+                      ("groom", '用户要求的轻度修饰，一句英文，例："He is clean-shaven, with no stubble or beard shadow"；不填就不修饰')):
         p.add_argument("--" + key, help=text)
     p.set_defaults(run=cmd_identity)
     p = sub.add_parser("shoot", help="出图。不带 --confirm 只报价")
@@ -905,6 +1203,21 @@ def main():
     p.add_argument("--confirm", action="store_true", help="用户已同意报价，真的出图")
     p.add_argument("--resume", action="store_true", help="接着等上次没出完的、接着下载没下完的，不新出图、不自动重出")
     p.set_defaults(run=cmd_shoot)
+    p = sub.add_parser("cover", help="照样式参考给新主题做封面。不带 --confirm 只报价")
+    p.add_argument("--job", required=True)
+    p.add_argument("--styles", nargs="+", help=f"喜欢的封面图，1 到 {MAX_STYLES} 张，只借样式")
+    p.add_argument("--look", help="英文：要从样式参考里学什么（标题字、配色、构图、场景、光线、装饰）")
+    p.add_argument("--scene", help="英文：这张新封面的画面，人在哪、做什么、和什么道具在一起")
+    p.add_argument("--title", help="大标题，原样写上封面")
+    p.add_argument("--above", help="标题上面的一行小字，可不填")
+    p.add_argument("--below", help="标题下面的一行字，可不填")
+    p.add_argument("--clothes", help="英文：这张封面里穿什么；不填用 identity 里的衣服")
+    p.add_argument("--name", help="这组封面的名字，用作文件名，默认“封面”")
+    p.add_argument("--n", type=int, default=1, help="出几张，1 到 4，默认 1")
+    p.add_argument("--budget", type=float, help="这次最多花多少积分（默认是报价的 1.5 倍，且至少多留一张的钱给自动重出）")
+    p.add_argument("--confirm", action="store_true", help="用户已同意报价，真的出图")
+    p.add_argument("--resume", action="store_true", help="接着等上次没出完的封面、接着下载没下完的，不新出图")
+    p.set_defaults(run=cmd_cover)
     p = sub.add_parser("page", help="重新生成看图页")
     p.add_argument("--job", required=True)
     p.add_argument("--open", action="store_true", help="生成后打开")
